@@ -48,7 +48,7 @@ using namespace daisysp;
 using namespace cycfi::q::literals;
 
 constexpr int AUDIO_BLOCK_SIZE = 48;
-constexpr int IR_LENGTH = 256;
+constexpr int IR_LENGTH = 1024;
 
 // CPU load meter
 static daisy::CpuLoadMeter cpu_load_meter;

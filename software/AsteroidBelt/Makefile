@@ -7,7 +7,7 @@ APP_TYPE = BOOT_SRAM
 
 # Compiler options
 #OPT = -O1
-OPT=-Os
+OPT=-Ofast
 # OPT=-Og -g
 
 # Library Locations
