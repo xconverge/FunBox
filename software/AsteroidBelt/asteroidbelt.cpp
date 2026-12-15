@@ -21,6 +21,7 @@ constexpr int SWITCH_3_POS1 = clevelandmusicco::Hothouse::SWITCH_3_UP;
 constexpr int SWITCH_3_POS3 = clevelandmusicco::Hothouse::SWITCH_3_DOWN;
 constexpr int KNOB_1 = clevelandmusicco::Hothouse::KNOB_1;
 constexpr int KNOB_2 = clevelandmusicco::Hothouse::KNOB_2;
+constexpr int KNOB_3 = clevelandmusicco::Hothouse::KNOB_3;
 constexpr int KNOB_4 = clevelandmusicco::Hothouse::KNOB_4;
 constexpr int KNOB_5 = clevelandmusicco::Hothouse::KNOB_5;
 constexpr int KNOB_6 = clevelandmusicco::Hothouse::KNOB_6;
@@ -35,6 +36,7 @@ constexpr int SWITCH_3_POS1 = daisy::FunboxHardware::SW_7;
 constexpr int SWITCH_3_POS3 = daisy::FunboxHardware::SW_8;
 constexpr int KNOB_1 = daisy::FunboxHardware::KNOB_1;
 constexpr int KNOB_2 = daisy::FunboxHardware::KNOB_2;
+constexpr int KNOB_3 = daisy::FunboxHardware::KNOB_3;
 constexpr int KNOB_4 = daisy::FunboxHardware::KNOB_4;
 constexpr int KNOB_5 = daisy::FunboxHardware::KNOB_5;
 constexpr int KNOB_6 = daisy::FunboxHardware::KNOB_6;
@@ -99,7 +101,7 @@ struct DriftMod {
 // ============================================================
 
 HardwareType hw;
-Parameter level, bass, mid, treble, reverb_amt;
+Parameter level, bass, mid, treble, reverb_amt, doubler_amt;
 // ============================================================
 // Model / DSP
 // ============================================================
@@ -148,12 +150,15 @@ float s_reverb_amt = 0.0f;
 
 
 // ============================================================
-// Tiny Bass Boost (pre-EQ)
+// Headphone Bass Boost (pre-EQ low shelf, set by toggle 2)
 // ============================================================
-float bass_boost_db = 0.0f; // Is set by toggle 2
-static const float BASS_FREQ = 110.0f;
-static const float BASS_Q = 0.7f;
-cycfi::q::peaking bass_boost(bass_boost_db, BASS_FREQ, 48000, BASS_Q);
+// Gain is in dB. Target is written by the UI thread; the audio thread
+// smooths it and recomputes coefficients so switching doesn't thump.
+volatile float t_bass_boost_db = 0.0f;
+float s_bass_boost_db = 0.0f;
+static const float BASS_FREQ = 150.0f;  // shelf corner
+static const float BASS_Q = 0.6f;       // gentle, no resonant bump
+cycfi::q::lowshelf bass_boost(0.0f, BASS_FREQ, 48000, BASS_Q);
 
 // ============================================================
 // EQ
@@ -201,7 +206,6 @@ struct BlockSyncCanceller {
 static BlockSyncCanceller block_cancel;
 
 // Headphone output conditioning
-cycfi::q::peaking hp_presence{0.0f, 3200.0f, 48000.0f, 0.9f};
 cycfi::q::highpass headphone_hpf{80.0f, 48000.0f, 0.707f};
 cycfi::q::lowpass headphone_lpf{7000.0f, 48000.0f, 0.707f};
 constexpr float crossfeed_amt = 0.08f;
@@ -215,9 +219,22 @@ float irBlock[128];
 
 constexpr size_t kDoublerMaxDelay = 4800;  // 0.1s at 48kHz
 DelayLine<float, kDoublerMaxDelay> stereoDoubler;
-float doublerDelayMs = 4.0f;
-bool doublerEnabled = false;
 DriftMod driftL, driftR;
+
+// Doubler mix (knob 3) and tap spacing (toggle 3)
+constexpr float DOUBLER_MIX_MAX = 0.3f;
+constexpr float DOUBLER_MIX_DEADZONE = 0.01f;  // knob fully CCW = off
+volatile float t_doubler_mix = 0.0f;   // written by UI thread
+volatile float t_dbl_baseL_ms = 8.0f;  // written by UI thread
+volatile float t_dbl_baseR_ms = 13.0f;
+float s_doubler_mix = 0.0f;  // smoothed, audio thread only
+float s_dbl_baseL_ms = 8.0f;
+float s_dbl_baseR_ms = 13.0f;
+
+// Band-limit the doubled voice: lows stay mono/tight (no low-end comb mud),
+// highs are softened so the double sits behind the main voice.
+cycfi::q::highpass doubler_hpf{200.0f, 48000.0f, 0.707f};
+cycfi::q::lowpass doubler_lpf{4500.0f, 48000.0f, 0.707f};
 
 inline float softlimit(float x) {
   const float limit = 0.9f;
@@ -251,6 +268,19 @@ static void AudioCallback(AudioHandle::InputBuffer in,
   s_mid_db += a * (m - s_mid_db);
   s_treble_db += a * (tr - s_treble_db);
   s_reverb_amt += a * (rv - s_reverb_amt);
+  s_doubler_mix += a * (t_doubler_mix - s_doubler_mix);
+  s_dbl_baseL_ms += a * (t_dbl_baseL_ms - s_dbl_baseL_ms);
+  s_dbl_baseR_ms += a * (t_dbl_baseR_ms - s_dbl_baseR_ms);
+
+  // Bass boost shelf: smooth toward target and reconfigure on change
+  {
+    static float last_boost = 0.0f;
+    s_bass_boost_db += a * (t_bass_boost_db - s_bass_boost_db);
+    if (fabsf(s_bass_boost_db - last_boost) > 0.01f) {
+      bass_boost.config(s_bass_boost_db, BASS_FREQ, sr, BASS_Q);
+      last_boost = s_bass_boost_db;
+    }
+  }
 
   // update EQ coeffs ONCE per block
   static float last[NUM_FILTERS] = {0, 0, 0};
@@ -272,7 +302,6 @@ static void AudioCallback(AudioHandle::InputBuffer in,
 
   // IR is ON if toggle 1 is not in the middle position
   const bool ir_on = (t_toggle1 != TogglePos::Middle);
-  const bool doubler_on = doublerEnabled;
 
   const float fade_inc = 1.0f / (hw.AudioSampleRate() * 0.05f);
 
@@ -284,6 +313,14 @@ static void AudioCallback(AudioHandle::InputBuffer in,
 
   const float wetAmountReverb = s_reverb_amt;
   const float dryAmountReverb = 1.0f - wetAmountReverb;
+
+  // Doubler: the doubled voice is scaled like the dry signal, and the sum is
+  // gently level-compensated so switching it on doesn't jump in volume.
+  const float dbl_mix = s_doubler_mix * dryAmountReverb;
+  const float dbl_norm = 1.0f / (1.0f + 0.5f * s_doubler_mix);
+  const float dbl_baseL_ms = s_dbl_baseL_ms;
+  const float dbl_baseR_ms = s_dbl_baseR_ms;
+  constexpr float dbl_depth_ms = 0.10f;  // keep SMALL (0.05..0.25 ms)
 
   // Now do additional processing per-sample
   for (size_t i = 0; i < size; ++i) {
@@ -298,33 +335,31 @@ static void AudioCallback(AudioHandle::InputBuffer in,
     // headphone conditioning AFTER tone stack
     cab = headphone_hpf(cab);
     cab = headphone_lpf(cab);
-    cab = hp_presence(cab);
 
     // Dattorro plate reverb (mono in, stereo out)
     reverb.process(cab, cab);
     float outL = dryAmountReverb * cab + wetAmountReverb * reverb.getLeftOutput();
     float outR = dryAmountReverb * cab + wetAmountReverb * reverb.getRightOutput();
 
-    if (doubler_on) {
-      const float mix = 0.28f;
-      const float baseL_ms = 8.0f;
-      const float baseR_ms = 13.0f;
-      const float depth_ms = 0.10f;  // keep SMALL (0.05..0.25 ms)
-
+    // Stereo doubler, fed from the pre-reverb signal so the reverb tail
+    // isn't doubled/smeared. The delay line is always written so it holds
+    // fresh audio when switched on (no stale burst), and the mix is smoothed
+    // so toggling doesn't click.
+    {
       float modL = driftL.Process();  // -1..1
       float modR = driftR.Process();  // -1..1
 
-      float dL = (baseL_ms + depth_ms * modL) * sr * 0.001f;
-      float dR = (baseR_ms + depth_ms * modR) * sr * 0.001f;
-
-      const float x = 0.5f * (outL + outR);
+      float dL = (dbl_baseL_ms + dbl_depth_ms * modL) * sr * 0.001f;
+      float dR = (dbl_baseR_ms + dbl_depth_ms * modR) * sr * 0.001f;
 
       float tapL = stereoDoubler.Read(dL);
       float tapR = stereoDoubler.Read(dR);
-      stereoDoubler.Write(x);
+      stereoDoubler.Write(doubler_lpf(doubler_hpf(cab)));
 
-      outL += mix * tapL;
-      outR += mix * tapR;
+      if (s_doubler_mix > 1e-4f) {
+        outL = (outL + dbl_mix * tapL) * dbl_norm;
+        outR = (outR + dbl_mix * tapR) * dbl_norm;
+      }
     }
 
     // Crossfeed
@@ -362,7 +397,7 @@ int main(void) {
 
   level.Init(hw.knobs[KNOB_1], 0.0f, 1.0f, Parameter::LINEAR);
   reverb_amt.Init(hw.knobs[KNOB_2], 0.0f, 0.2f, Parameter::LINEAR);
-  // Knob 3 unused
+  doubler_amt.Init(hw.knobs[KNOB_3], 0.0f, DOUBLER_MIX_MAX, Parameter::LINEAR);
   bass.Init(hw.knobs[KNOB_4], 0.0f, 1.0f, Parameter::LINEAR);
   mid.Init(hw.knobs[KNOB_5], 0.0f, 1.0f, Parameter::LINEAR);
   treble.Init(hw.knobs[KNOB_6], 0.0f, 1.0f, Parameter::LINEAR);
@@ -388,7 +423,8 @@ int main(void) {
   dc_out_L.Init(hw.AudioSampleRate());
   dc_out_R.Init(hw.AudioSampleRate());
   stereoDoubler.Init();
-  stereoDoubler.SetDelay(doublerDelayMs * (hw.AudioSampleRate() / 1000.0f));
+  doubler_hpf.config(200.0f, hw.AudioSampleRate(), 0.707f);
+  doubler_lpf.config(4500.0f, hw.AudioSampleRate(), 0.707f);
   driftL.Init(hw.AudioSampleRate(), 2.0f, 250.0f,
               0xA341316Cu);  // update 2 Hz, slew 250 ms
   driftR.Init(hw.AudioSampleRate(), 2.3f, 280.0f,
@@ -403,28 +439,6 @@ int main(void) {
   while (1) {
     hw.ProcessAnalogControls();
     hw.ProcessDigitalControls();
-
-    // Read 3-way toggles and apply behaviors
-    auto cab_freqs = [](TogglePos pos, float& hpf, float& lpf) {
-      switch (pos) {
-        case TogglePos::Left:
-          hpf = 90.0f;
-          lpf = 6500.0f;
-          break;  // 1x12 open
-        case TogglePos::Middle:
-          hpf = 70.0f;
-          lpf = 7000.0f;
-          break;  // 2x12
-        case TogglePos::Right:
-          hpf = 60.0f;
-          lpf = 5500.0f;
-          break;  // 4x12
-        default:
-          hpf = 80.0f;
-          lpf = 7000.0f;
-          break;
-      }
-    };
 
     // Toggle 1: IR selection
     TogglePos new_t1 =
@@ -460,28 +474,40 @@ int main(void) {
       t_toggle2 = new_t2;
       switch (t_toggle2) {
         case TogglePos::Left:
-          bass_boost_db = 0.0f; // No boost
+          t_bass_boost_db = 0.0f;  // No boost
           break;
         case TogglePos::Middle:
-          bass_boost_db = 0.2f; // Small boost
+          t_bass_boost_db = 2.5f;  // Small boost
           break;
         case TogglePos::Right:
-          bass_boost_db = 0.5f; // Large boost
+          t_bass_boost_db = 5.0f;  // Large boost
           break;
         default:
-          bass_boost_db = 0.2f;
+          t_bass_boost_db = 2.5f;
           break;
       }
-      bass_boost.config(bass_boost_db, BASS_FREQ, hw.AudioSampleRate(), BASS_Q);
     }
 
-    // Toggle 3: Doubler enable
+    // Toggle 3: Doubler spacing (Left = tight, Middle = normal, Right = wide)
     TogglePos new_t3 =
       map_three_way(hw.switches[SWITCH_3_POS1].Pressed(),
               hw.switches[SWITCH_3_POS3].Pressed());
     if (new_t3 != t_toggle3) {
       t_toggle3 = new_t3;
-      doublerEnabled = (t_toggle3 == TogglePos::Right);
+      switch (t_toggle3) {
+        case TogglePos::Left:
+          t_dbl_baseL_ms = 6.0f;
+          t_dbl_baseR_ms = 9.5f;
+          break;
+        case TogglePos::Right:
+          t_dbl_baseL_ms = 12.0f;
+          t_dbl_baseR_ms = 19.0f;
+          break;
+        default:
+          t_dbl_baseL_ms = 8.0f;
+          t_dbl_baseR_ms = 13.0f;
+          break;
+      }
     }
 
     // Write targets ONLY
@@ -490,6 +516,10 @@ int main(void) {
     t_mid_db = mapEqDb(mid.Process());
     t_treble_db = mapEqDb(treble.Process());
     t_reverb_amt = reverb_amt.Process();
+    {
+      const float dm = doubler_amt.Process();
+      t_doubler_mix = (dm < DOUBLER_MIX_DEADZONE) ? 0.0f : dm;
+    }
 
     NoiseMitigatingDelay(1);
   }
