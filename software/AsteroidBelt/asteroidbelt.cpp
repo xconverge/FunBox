@@ -176,7 +176,29 @@ cycfi::q::peaking eq[NUM_FILTERS] = {{0, eq_freqs[0], 48000, eq_q[0]},
 // Noise mitigation
 // ============================================================
 
+static void NoiseMitigatingDelay(uint32_t ms) {
+  static volatile float dummy = 0.123f;
+  const uint32_t start = System::GetNow();
+
+  while (System::GetNow() - start < ms) {
+    dummy = sinf(dummy + 0.01f);
+  }
+}
+
 DcBlock dc_in, dc_out_L, dc_out_R;
+
+struct BlockSyncCanceller {
+  float avg[AUDIO_BLOCK_SIZE] = {};
+  static constexpr float mu = 0.02f;
+  static constexpr float mix = 1.0f;
+
+  inline float Process(float x, size_t n) {
+    avg[n] += mu * (x - avg[n]);
+    return x - mix * avg[n];
+  }
+};
+
+static BlockSyncCanceller block_cancel;
 
 // Headphone output conditioning
 cycfi::q::peaking hp_presence{0.0f, 3200.0f, 48000.0f, 0.9f};
@@ -242,6 +264,7 @@ static void AudioCallback(AudioHandle::InputBuffer in,
 
   for (size_t i = 0; i < size; ++i) {
     float x = dc_in.Process(in[0][i]);
+    x = block_cancel.Process(x, i);
 
     // Apply tiny bass boost before EQ
     sigBlock[i] = bass_boost(x);
@@ -468,6 +491,6 @@ int main(void) {
     t_treble_db = mapEqDb(treble.Process());
     t_reverb_amt = reverb_amt.Process();
 
-    System::Delay(1);
+    NoiseMitigatingDelay(1);
   }
 }
