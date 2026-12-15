@@ -197,30 +197,6 @@ float doublerDelayMs = 4.0f;
 bool doublerEnabled = false;
 DriftMod driftL, driftR;
 
-// ============================================================
-// Block-sync whine canceller + diagnostics
-// ============================================================
-
-// Removes anything exactly periodic with the audio block (all harmonics of
-// sr/AUDIO_BLOCK_SIZE, e.g. 1 kHz, 2 kHz, ... at 48 samples / 48 kHz) by
-// keeping a running average of each sample slot within the block and
-// subtracting it. Each slot updates once per block, so tau ~= 1/mu blocks
-// (~50 ms at mu = 0.02); notches are only a few Hz wide.
-struct BlockSyncCanceller {
-  float avg[128] = {0};
-  float mu = 0.02f;
-  inline float Process(float x, size_t n) {
-    avg[n] += mu * (x - avg[n]);
-    return x - avg[n];
-  }
-};
-BlockSyncCanceller block_cancel;
-
-volatile bool cancel_on = false;        // toggle 3: not pos1
-volatile bool diag_burn_cpu = false;    // toggle 2 pos1: run FIR even when IR off
-volatile bool diag_mute_input = false;  // toggle 2 pos3: zero the ADC input
-float scratchBlock[128];
-
 inline float softlimit(float x) {
   const float limit = 0.9f;
   if (x > limit) return limit + (x - limit) * 0.1f;
@@ -265,12 +241,7 @@ static void AudioCallback(AudioHandle::InputBuffer in,
   }
 
   for (size_t i = 0; i < size; ++i) {
-    float x = diag_mute_input ? 0.0f : in[0][i];
-    x = dc_in.Process(x);
-
-    // Always adapt so A/B switching of the canceller is instant
-    const float cancelled = block_cancel.Process(x, i);
-    if (cancel_on) x = cancelled;
+    float x = dc_in.Process(in[0][i]);
 
     // Apply tiny bass boost before EQ
     sigBlock[i] = bass_boost(x);
@@ -285,8 +256,6 @@ static void AudioCallback(AudioHandle::InputBuffer in,
   if (ir_on) {
     mIR.processBlock(sigBlock, irBlock, size);
   } else {
-    // Diagnostic: same CPU load as IR on, output discarded
-    if (diag_burn_cpu) mIR.processBlock(sigBlock, scratchBlock, size);
     std::copy(sigBlock, sigBlock + size, irBlock);
   }
 
@@ -460,29 +429,35 @@ int main(void) {
       }
     }
 
-    // Toggle 2 (diagnostics, temporarily replaces bass boost which stays 0 dB):
-    //   pos1 = run FIR even when IR is off (CPU load test)
-    //   middle = normal
-    //   pos3 = mute ADC input in software (is the whine injected after DSP?)
+    // Toggle 2: Adjust bass boost dB
     TogglePos new_t2 =
       map_three_way(hw.switches[SWITCH_2_POS1].Pressed(),
               hw.switches[SWITCH_2_POS3].Pressed());
     if (new_t2 != t_toggle2) {
       t_toggle2 = new_t2;
-      diag_burn_cpu = (t_toggle2 == TogglePos::Left);
-      diag_mute_input = (t_toggle2 == TogglePos::Right);
+      switch (t_toggle2) {
+        case TogglePos::Left:
+          bass_boost_db = 0.0f; // No boost
+          break;
+        case TogglePos::Middle:
+          bass_boost_db = 0.2f; // Small boost
+          break;
+        case TogglePos::Right:
+          bass_boost_db = 0.5f; // Large boost
+          break;
+        default:
+          bass_boost_db = 0.2f;
+          break;
+      }
+      bass_boost.config(bass_boost_db, BASS_FREQ, hw.AudioSampleRate(), BASS_Q);
     }
 
-    // Toggle 3: block-sync canceller + doubler
-    //   pos1 = canceller off
-    //   middle = canceller on
-    //   pos3 = canceller on + doubler
+    // Toggle 3: Doubler enable
     TogglePos new_t3 =
       map_three_way(hw.switches[SWITCH_3_POS1].Pressed(),
               hw.switches[SWITCH_3_POS3].Pressed());
     if (new_t3 != t_toggle3) {
       t_toggle3 = new_t3;
-      cancel_on = (t_toggle3 != TogglePos::Left);
       doublerEnabled = (t_toggle3 == TogglePos::Right);
     }
 
