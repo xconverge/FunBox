@@ -194,11 +194,24 @@ DcBlock dc_in, dc_out_L, dc_out_R;
 
 struct BlockSyncCanceller {
   float avg[AUDIO_BLOCK_SIZE] = {};
-  static constexpr float mu = 0.02f;
+  float envelope = 0.0f;
+
+  static constexpr float mu = 0.002f;
   static constexpr float mix = 1.0f;
+  static constexpr float threshold = 0.005f;
+  static constexpr float release = 0.99995f;
 
   inline float Process(float x, size_t n) {
-    avg[n] += mu * (x - avg[n]);
+    const float residual = x - avg[n];
+
+    envelope = fmaxf(fabsf(residual),
+                     envelope * release);
+
+    // Only learn when the guitar is quiet.
+    if (envelope < threshold) {
+      avg[n] += mu * residual;
+    }
+
     return x - mix * avg[n];
   }
 };
