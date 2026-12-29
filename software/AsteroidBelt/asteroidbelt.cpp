@@ -9,13 +9,6 @@
 #include "ImpulseResponse/ir_data.h"
 #include "Dattorro/Dattorro.hpp"
 #include "daisysp.h"
-
-#ifndef USE_NOISE_MITIGATIONS
-// Set to 1 to enable the noise mitigations for the daisy seed 2, for the daisy
-// seed 3 these are not needed
-#define USE_NOISE_MITIGATIONS 0
-#endif
-
 #define USE_HOTHOUSE_HARDWARE
 #ifdef USE_HOTHOUSE_HARDWARE
 #include "hothouse_hardware.h"
@@ -188,7 +181,6 @@ cycfi::q::peaking eq[NUM_FILTERS] = {{0, eq_freqs[0], 48000, eq_q[0]},
 // Noise mitigation
 // ============================================================
 
-#if USE_NOISE_MITIGATIONS
 static void NoiseMitigatingDelay(uint32_t ms) {
   static volatile float dummy = 0.123f;
   const uint32_t start = System::GetNow();
@@ -197,6 +189,8 @@ static void NoiseMitigatingDelay(uint32_t ms) {
     dummy = sinf(dummy + 0.01f);
   }
 }
+
+DcBlock dc_in, dc_out_L, dc_out_R;
 
 struct BlockSyncCanceller {
   float avg[AUDIO_BLOCK_SIZE] = {};
@@ -223,9 +217,6 @@ struct BlockSyncCanceller {
 };
 
 static BlockSyncCanceller block_cancel;
-#endif
-
-DcBlock dc_in, dc_out_L, dc_out_R;
 
 // Headphone output conditioning
 cycfi::q::highpass headphone_hpf{80.0f, 48000.0f, 0.707f};
@@ -316,9 +307,7 @@ static void AudioCallback(AudioHandle::InputBuffer in,
 
   for (size_t i = 0; i < size; ++i) {
     float x = dc_in.Process(in[0][i]);
-#if USE_NOISE_MITIGATIONS
     x = block_cancel.Process(x, i);
-#endif
 
     // Apply tiny bass boost before EQ
     sigBlock[i] = bass_boost(x);
@@ -545,10 +534,6 @@ int main(void) {
       t_doubler_mix = (dm < DOUBLER_MIX_DEADZONE) ? 0.0f : dm;
     }
 
-#if USE_NOISE_MITIGATIONS
     NoiseMitigatingDelay(1);
-#else
-    System::Delay(1);
-#endif
   }
 }
